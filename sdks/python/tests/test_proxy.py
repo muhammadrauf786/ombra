@@ -208,3 +208,18 @@ def test_loopback_relay_handshake_timeout(monkeypatch: pytest.MonkeyPatch):
             assert cli.recv(16) == b""
     finally:
         relay.stop()
+
+
+@pytest.mark.parametrize("scheme", ["socks5", "socks5h"])
+def test_parse_proxy_string_rejects_overlong_socks5_credentials(scheme):
+    with pytest.raises(ProxyError, match="username exceeds 255 bytes"):
+        parse_proxy(f"{scheme}://{'u' * 300}:pass@proxy.internal:1080")
+    with pytest.raises(ProxyError, match="password exceeds 255 bytes"):
+        parse_proxy(f"{scheme}://user:{'p' * 300}@proxy.internal:1080")
+
+
+def test_parse_proxy_dict_bracketed_ipv6_host():
+    proxy = parse_proxy({"type": "socks5", "host": "[::1]", "port": 1080})
+    assert proxy is not None
+    assert proxy.host == "::1"
+    assert proxy.server_url == "socks5://[::1]:1080"
