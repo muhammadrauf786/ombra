@@ -47,14 +47,14 @@ class NormalizedProxy:
     @property
     def server_url(self) -> str:
         """Credential-free server URL safe for CLI flags and logs."""
-        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         return f"{self.scheme}://{host_fmt}:{self.port}"
 
     def upstream_url_for_geoip(self) -> str:
         """Full URL including credentials for internal GeoIP client use only."""
         from urllib.parse import quote
 
-        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        host_fmt = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
         if not self.has_credentials:
             return f"{self.scheme}://{host_fmt}:{self.port}"
         user = quote(self.username or "", safe="")
@@ -114,6 +114,12 @@ def _parse_proxy_string(raw: str) -> NormalizedProxy:
     if username == "" and password is None:
         username = None
 
+    if scheme in {"socks5", "socks5h"}:
+        if username and len(username.encode("utf-8")) > 255:
+            raise ProxyError("SOCKS5 proxy username exceeds 255 bytes.")
+        if password and len(password.encode("utf-8")) > 255:
+            raise ProxyError("SOCKS5 proxy password exceeds 255 bytes.")
+
     return NormalizedProxy(
         scheme="socks5" if scheme == "socks5h" else scheme,
         host=parsed.hostname,
@@ -159,10 +165,15 @@ def _parse_proxy_dict(data: dict[str, Any]) -> NormalizedProxy:
         host = data["host"]
         if not isinstance(host, str) or not host.strip():
             raise InvalidOptionError("proxy.host must be a non-empty string.")
+        host = host.strip()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1].strip()
+            if not host:
+                raise InvalidOptionError("proxy.host must be a non-empty string.")
         port = data["port"]
         if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
             raise InvalidOptionError("proxy.port must be an integer between 1 and 65535.")
-        base = NormalizedProxy(scheme=scheme.lower(), host=host.strip(), port=port)
+        base = NormalizedProxy(scheme=scheme.lower(), host=host, port=port)
         username = data.get("username")
         password = data.get("password")
 
