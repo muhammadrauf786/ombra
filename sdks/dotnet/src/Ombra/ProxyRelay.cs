@@ -22,7 +22,7 @@ internal sealed class NormalizedProxy
     {
         get
         {
-            var hostFmt = Host.Contains(':') && !Host.StartsWith('[') ? $"[{Host}]" : Host;
+            var hostFmt = Host.Contains(':') ? $"[{Host}]" : Host;
             return $"{Scheme}://{hostFmt}:{Port}";
         }
     }
@@ -36,11 +36,12 @@ internal sealed class NormalizedProxy
         string? bypass = null)
     {
         Scheme = scheme == "socks5h" ? "socks5" : scheme;
-        Host = host.Trim('[', ']');
+        Host = ProxyParser.NormalizeHost(host, asOptionError: false);
         Port = port;
         Username = username;
         Password = password;
         Bypass = bypass;
+        ProxyParser.ValidateSocks5CredLengths(Scheme, Username, Password);
     }
 
     public string[] Secrets()
@@ -127,22 +128,18 @@ internal static class ProxyParser
                     $"Proxy.Type must be 'http', 'https', or 'socks5', got '{proxy.Type}'.");
             }
 
-            if (string.IsNullOrWhiteSpace(proxy.Host))
-            {
-                throw new InvalidOptionException("Proxy.Host must be a non-empty string.");
-            }
+            var host = NormalizeHost(proxy.Host, asOptionError: true);
 
             if (proxy.Port.Value is < 1 or > 65535)
             {
                 throw new InvalidOptionException("Proxy.Port must be an integer between 1 and 65535.");
             }
 
-            baseProxy = new NormalizedProxy(scheme, proxy.Host.Trim(), proxy.Port.Value);
+            baseProxy = new NormalizedProxy(scheme, host, proxy.Port.Value);
             username = proxy.Username;
             password = proxy.Password;
         }
 
-        ValidateSocks5CredLengths(baseProxy.Scheme, username, password);
         return new NormalizedProxy(baseProxy.Scheme, baseProxy.Host, baseProxy.Port, username, password, proxy.Bypass);
     }
 
@@ -217,22 +214,43 @@ internal static class ProxyParser
             portStr = hostPort[(colon + 1)..];
         }
 
-        if (string.IsNullOrEmpty(host) || !portStr.All(char.IsAsciiDigit) || !int.TryParse(portStr, out var port))
+        if (!portStr.All(char.IsAsciiDigit) || !int.TryParse(portStr, out var port))
         {
             throw new ProxyException("Proxy URL must include a valid host and port (1..65535).");
         }
+
+        host = NormalizeHost(host, asOptionError: false);
 
         if (port is < 1 or > 65535)
         {
             throw new ProxyException("Proxy URL port must be between 1 and 65535.");
         }
 
-        var normalizedScheme = schemeLower == "socks5h" ? "socks5" : schemeLower;
-        ValidateSocks5CredLengths(normalizedScheme, username, password);
-        return new NormalizedProxy(normalizedScheme, host, port, username, password);
+        return new NormalizedProxy(schemeLower, host, port, username, password);
     }
 
-    private static void ValidateSocks5CredLengths(string scheme, string? username, string? password)
+    internal static string NormalizeHost(string host, bool asOptionError)
+    {
+        var value = host.Trim();
+        if (value.StartsWith('[') && value.EndsWith(']') && value.Contains(':'))
+        {
+            value = value[1..^1].Trim();
+        }
+
+        if (string.IsNullOrEmpty(value) ||
+            value.Contains('[') ||
+            value.Contains(']') ||
+            value.Any(char.IsWhiteSpace))
+        {
+            throw asOptionError
+                ? new InvalidOptionException("Proxy.Host must be a non-empty string.")
+                : new ProxyException("Proxy URL must include a valid host and port (1..65535).");
+        }
+
+        return value;
+    }
+
+    internal static void ValidateSocks5CredLengths(string scheme, string? username, string? password)
     {
         if (scheme is not ("socks5" or "socks5h"))
         {

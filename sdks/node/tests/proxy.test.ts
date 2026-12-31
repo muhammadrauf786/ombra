@@ -151,6 +151,53 @@ describe("proxy parsing and LoopbackProxyRelay", () => {
     assert.throws(() => parseProxy("socks5://" + "u".repeat(260) + ":p@127.0.0.1:1080"), ProxyError);
   });
 
+  it("enforces SOCKS5 255-byte credential limits and strict host normalization", () => {
+    for (const scheme of ["socks5", "socks5h"] as const) {
+      const exact = parseProxy(`${scheme}://${"u".repeat(255)}:${"p".repeat(255)}@proxy.internal:1080`)!;
+      assert.equal(Buffer.byteLength(exact.username!, "utf8"), 255);
+      assert.equal(Buffer.byteLength(exact.password!, "utf8"), 255);
+
+      const encodedOk = parseProxy(`${scheme}://${"%20".repeat(100)}:${"%D0%BF".repeat(127)}a@proxy.internal:1080`)!;
+      assert.equal(Buffer.byteLength(encodedOk.username!, "utf8"), 100);
+      assert.equal(Buffer.byteLength(encodedOk.password!, "utf8"), 255);
+
+      assert.throws(() => parseProxy(`${scheme}://${"u".repeat(256)}:p@proxy.internal:1080`), ProxyError);
+      assert.throws(() => parseProxy(`${scheme}://u:${"p".repeat(256)}@proxy.internal:1080`), ProxyError);
+      assert.throws(() => parseProxy(`${scheme}://${"%D0%BF".repeat(128)}:p@proxy.internal:1080`), ProxyError);
+      assert.throws(() => parseProxy(`${scheme}://u:${"%D0%BF".repeat(128)}@proxy.internal:1080`), ProxyError);
+    }
+
+    assert.throws(
+      () => parseProxy({ type: "socks5", host: "proxy.internal", port: 1080, username: "п".repeat(128) }),
+      ProxyError,
+    );
+    assert.throws(
+      () => parseProxy({ server: "socks5://proxy.internal:1080", password: "п".repeat(128) }),
+      ProxyError,
+    );
+
+    const httpLong = parseProxy(`http://${"u".repeat(300)}:${"p".repeat(300)}@proxy.internal:8080`)!;
+    assert.equal(httpLong.username!.length, 300);
+
+    for (const type of ["http", "https", "socks5"] as const) {
+      const ipv6 = parseProxy({ type, host: "[::1]", port: 1080, username: "u", password: "p" })!;
+      assert.equal(ipv6.host, "::1");
+      assert.equal(ipv6.serverUrl, `${type}://[::1]:1080`);
+      assert.equal(ipv6.upstreamUrlForGeoip(), `${type}://u:p@[::1]:1080`);
+    }
+
+    for (const badHost of ["[]", "[ ]", "[[::1]]", "[::1", "::1]", "[example.com]", "bad host"]) {
+      assert.throws(
+        () => parseProxy({ type: "socks5", host: badHost, port: 1080 }),
+        InvalidOptionError,
+      );
+    }
+
+    for (const badUrl of ["socks5://[   ]:1080", "socks5://u:p@[[::1]]:1080", "socks5://bad host:1080"]) {
+      assert.throws(() => parseProxy(badUrl), ProxyError);
+    }
+  });
+
   it("passes unauthenticated proxies directly without starting a relay", async () => {
     const parsed = parseProxy({ type: "http", host: "127.0.0.1", port: 8080, bypass: "localhost" });
     const { proxyArgs, relay } = await prepareProxy(parsed);

@@ -26,6 +26,21 @@ export interface NormalizedProxy {
   secrets(): string[];
 }
 
+function normalizeHost(
+  host: string,
+  ErrorCtor: typeof InvalidOptionError | typeof ProxyError,
+  message: string,
+): string {
+  let value = host.trim();
+  if (value.startsWith("[") && value.endsWith("]") && value.includes(":")) {
+    value = value.slice(1, -1).trim();
+  }
+  if (!value || value.includes("[") || value.includes("]") || /\s/.test(value)) {
+    throw new ErrorCtor(message);
+  }
+  return value;
+}
+
 function makeNormalizedProxy(params: {
   scheme: "http" | "https" | "socks5" | "socks5h";
   host: string;
@@ -35,13 +50,26 @@ function makeNormalizedProxy(params: {
   bypass?: string;
 }): NormalizedProxy {
   const scheme = params.scheme === "socks5h" ? "socks5" : params.scheme;
-  const hostFmt = params.host.includes(":") && !params.host.startsWith("[") ? `[${params.host}]` : params.host;
+  const host = normalizeHost(
+    params.host,
+    ProxyError,
+    "Proxy URL must include a valid host and port (1..65535).",
+  );
+  if (scheme === "socks5") {
+    if (params.username && Buffer.byteLength(params.username, "utf8") > 255) {
+      throw new ProxyError("SOCKS5 proxy username exceeds 255 bytes.");
+    }
+    if (params.password && Buffer.byteLength(params.password, "utf8") > 255) {
+      throw new ProxyError("SOCKS5 proxy password exceeds 255 bytes.");
+    }
+  }
+  const hostFmt = host.includes(":") ? `[${host}]` : host;
   const hasCredentials = params.username !== undefined || params.password !== undefined;
   const serverUrl = `${scheme}://${hostFmt}:${params.port}`;
 
   return {
     scheme,
-    host: params.host.replace(/^\[|\]$/g, ""),
+    host,
     port: params.port,
     username: params.username,
     password: params.password,
@@ -124,21 +152,17 @@ function parseProxyString(raw: string): NormalizedProxy {
     portStr = hostPort.slice(colon + 1);
   }
 
-  if (!host || !/^\d+$/.test(portStr)) {
+  if (!/^\d+$/.test(portStr)) {
     throw new ProxyError("Proxy URL must include a valid host and port (1..65535).");
   }
+  host = normalizeHost(
+    host,
+    ProxyError,
+    "Proxy URL must include a valid host and port (1..65535).",
+  );
   const port = Number.parseInt(portStr, 10);
   if (port < 1 || port > 65535) {
     throw new ProxyError("Proxy URL port must be between 1 and 65535.");
-  }
-
-  if (schemeLower === "socks5" || schemeLower === "socks5h") {
-    if (username && Buffer.byteLength(username, "utf8") > 255) {
-      throw new ProxyError("SOCKS5 proxy username exceeds 255 bytes.");
-    }
-    if (password && Buffer.byteLength(password, "utf8") > 255) {
-      throw new ProxyError("SOCKS5 proxy password exceeds 255 bytes.");
-    }
   }
 
   return makeNormalizedProxy({
@@ -201,15 +225,16 @@ export function parseProxy(proxy: ProxyInput | undefined | null): NormalizedProx
         `proxy.type must be 'http', 'https', or 'socks5', got '${String(schemeRaw)}'.`,
       );
     }
-    if (typeof raw.host !== "string" || !raw.host.trim()) {
+    if (typeof raw.host !== "string") {
       throw new InvalidOptionError("proxy.host must be a non-empty string.");
     }
+    const host = normalizeHost(raw.host, InvalidOptionError, "proxy.host must be a non-empty string.");
     if (typeof raw.port !== "number" || !Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535) {
       throw new InvalidOptionError("proxy.port must be an integer between 1 and 65535.");
     }
     base = makeNormalizedProxy({
       scheme: schemeRaw.toLowerCase() as "http" | "https" | "socks5",
-      host: raw.host.trim(),
+      host,
       port: raw.port,
     });
     username = raw.username as string | undefined;
@@ -221,14 +246,6 @@ export function parseProxy(proxy: ProxyInput | undefined | null): NormalizedProx
   }
   if (password !== undefined && typeof password !== "string") {
     throw new InvalidOptionError("proxy.password must be a string.");
-  }
-  if (base.scheme === "socks5" || base.scheme === "socks5h") {
-    if (username && Buffer.byteLength(username, "utf8") > 255) {
-      throw new ProxyError("SOCKS5 proxy username exceeds 255 bytes.");
-    }
-    if (password && Buffer.byteLength(password, "utf8") > 255) {
-      throw new ProxyError("SOCKS5 proxy password exceeds 255 bytes.");
-    }
   }
 
   return makeNormalizedProxy({

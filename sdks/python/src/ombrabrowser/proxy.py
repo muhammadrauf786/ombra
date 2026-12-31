@@ -29,16 +29,42 @@ _ALLOWED_PROXY_KEYS = frozenset({"type", "host", "port", "username", "password",
 _ALLOWED_PROXY_TYPES = frozenset({"http", "https", "socks5", "socks5h"})
 
 
+def _normalize_host(
+    host: str,
+    error_cls: type[Exception],
+    message: str,
+) -> str:
+    value = host.strip()
+    if value.startswith("[") and value.endswith("]") and ":" in value:
+        value = value[1:-1].strip()
+    if not value or "[" in value or "]" in value or any(ch.isspace() for ch in value):
+        raise error_cls(message)
+    return value
+
+
 @dataclass(frozen=True, repr=False)
 class NormalizedProxy:
     """Parsed proxy configuration. Credentials are omitted from __repr__."""
 
-    scheme: str          # "http" | "https" | "socks5" | "socks5h"
+    scheme: str          # "http" | "https" | "socks5" ("socks5h" normalized to "socks5")
     host: str
     port: int
     username: str | None = None
     password: str | None = None
     bypass: str | None = None
+
+    def __post_init__(self) -> None:
+        scheme = "socks5" if self.scheme == "socks5h" else self.scheme
+        object.__setattr__(self, "scheme", scheme)
+        host = _normalize_host(
+            self.host, ProxyError, "Proxy URL must include a valid host and port (1..65535)."
+        )
+        object.__setattr__(self, "host", host)
+        if scheme == "socks5":
+            if self.username and len(self.username.encode("utf-8")) > 255:
+                raise ProxyError("SOCKS5 proxy username exceeds 255 bytes.")
+            if self.password and len(self.password.encode("utf-8")) > 255:
+                raise ProxyError("SOCKS5 proxy password exceeds 255 bytes.")
 
     @property
     def has_credentials(self) -> bool:
@@ -108,6 +134,9 @@ def _parse_proxy_string(raw: str) -> NormalizedProxy:
         )
     if not parsed.hostname or port is None or not (1 <= port <= 65535):
         raise ProxyError("Proxy URL must include a valid host and port (1..65535).")
+    host = _normalize_host(
+        parsed.hostname, ProxyError, "Proxy URL must include a valid host and port (1..65535)."
+    )
 
     username = unquote(parsed.username) if parsed.username is not None else None
     password = unquote(parsed.password) if parsed.password is not None else None
@@ -115,8 +144,8 @@ def _parse_proxy_string(raw: str) -> NormalizedProxy:
         username = None
 
     return NormalizedProxy(
-        scheme="socks5" if scheme == "socks5h" else scheme,
-        host=parsed.hostname,
+        scheme=scheme,
+        host=host,
         port=port,
         username=username,
         password=password,
@@ -157,12 +186,13 @@ def _parse_proxy_dict(data: dict[str, Any]) -> NormalizedProxy:
                 f"proxy.type must be 'http', 'https', or 'socks5', got {scheme!r}."
             )
         host = data["host"]
-        if not isinstance(host, str) or not host.strip():
+        if not isinstance(host, str):
             raise InvalidOptionError("proxy.host must be a non-empty string.")
+        host = _normalize_host(host, InvalidOptionError, "proxy.host must be a non-empty string.")
         port = data["port"]
         if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
             raise InvalidOptionError("proxy.port must be an integer between 1 and 65535.")
-        base = NormalizedProxy(scheme=scheme.lower(), host=host.strip(), port=port)
+        base = NormalizedProxy(scheme=scheme.lower(), host=host, port=port)
         username = data.get("username")
         password = data.get("password")
 
@@ -170,12 +200,6 @@ def _parse_proxy_dict(data: dict[str, Any]) -> NormalizedProxy:
         raise InvalidOptionError("proxy.username must be a string.")
     if password is not None and not isinstance(password, str):
         raise InvalidOptionError("proxy.password must be a string.")
-
-    if base.scheme in {"socks5", "socks5h"}:
-        if username and len(username.encode("utf-8")) > 255:
-            raise ProxyError("SOCKS5 proxy username exceeds 255 bytes.")
-        if password and len(password.encode("utf-8")) > 255:
-            raise ProxyError("SOCKS5 proxy password exceeds 255 bytes.")
 
     return NormalizedProxy(
         scheme=base.scheme,
