@@ -10,7 +10,7 @@ import threading
 import pytest
 
 from ombrabrowser.errors import InvalidOptionError, ProxyError
-from ombrabrowser.proxy import LoopbackProxyRelay, parse_proxy, prepare_proxy
+from ombrabrowser.proxy import LoopbackProxyRelay, NormalizedProxy, parse_proxy, prepare_proxy
 
 
 def _recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -208,3 +208,66 @@ def test_loopback_relay_handshake_timeout(monkeypatch: pytest.MonkeyPatch):
             assert cli.recv(16) == b""
     finally:
         relay.stop()
+
+
+@pytest.mark.parametrize("scheme", ["socks5", "socks5h"])
+def test_parse_proxy_string_socks5_credential_byte_limits(scheme):
+    # Exactly 255 UTF-8 bytes is allowed (including percent-encoded UTF-8).
+    exact_user = parse_proxy(f"{scheme}://{'u' * 255}:{'p' * 255}@proxy.internal:1080")
+    assert exact_user is not None and len(exact_user.username.encode("utf-8")) == 255
+
+    # Percent-encoded strings longer than 255 chars are allowed if decoded UTF-8 is <= 255 bytes.
+    encoded_ok = parse_proxy(f"{scheme}://{'%20' * 100}:{'%D0%BF' * 127}a@proxy.internal:1080")
+    assert encoded_ok is not None
+    assert len(encoded_ok.username.encode("utf-8")) == 100
+    assert len(encoded_ok.password.encode("utf-8")) == 255
+
+    # 256 UTF-8 bytes (ASCII and multi-byte UTF-8) must raise ProxyError.
+    with pytest.raises(ProxyError, match="username exceeds 255 bytes"):
+        parse_proxy(f"{scheme}://{'u' * 256}:pass@proxy.internal:1080")
+    with pytest.raises(ProxyError, match="password exceeds 255 bytes"):
+        parse_proxy(f"{scheme}://user:{'p' * 256}@proxy.internal:1080")
+    with pytest.raises(ProxyError, match="username exceeds 255 bytes"):
+        parse_proxy(f"{scheme}://{'%D0%BF' * 128}:pass@proxy.internal:1080")
+    with pytest.raises(ProxyError, match="password exceeds 255 bytes"):
+        parse_proxy(f"{scheme}://user:{'%D0%BF' * 128}@proxy.internal:1080")
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_parse_proxy_http_allows_credentials_over_255_bytes(scheme):
+    proxy = parse_proxy(f"{scheme}://{'u' * 300}:{'p' * 300}@proxy.internal:8080")
+    assert proxy is not None
+    assert len(proxy.username) == 300
+    assert len(proxy.password) == 300
+
+
+def test_parse_proxy_host_normalization_and_bracket_validation():
+    for scheme in ("http", "https", "socks5"):
+        proxy = parse_proxy(
+            {
+                "type": scheme,
+                "host": "[::1]",
+                "port": 1080,
+                "username": "u",
+                "password": "p",
+            }
+        )
+        assert proxy is not None
+        assert proxy.host == "::1"
+        assert proxy.server_url == f"{scheme}://[::1]:1080"
+        assert proxy.upstream_url_for_geoip() == f"{scheme}://u:p@[::1]:1080"
+
+    # Direct NormalizedProxy construction also enforces host and SOCKS5 credential invariants.
+    direct = NormalizedProxy(scheme="socks5h", host="[::1]", port=1080)
+    assert direct.scheme == "socks5"
+    assert direct.host == "::1"
+    with pytest.raises(ProxyError, match="username exceeds 255 bytes"):
+        NormalizedProxy(scheme="socks5", host="::1", port=1080, username="u" * 256)
+
+    for bad_host in ("[]", "[ ]", "[[::1]]", "[::1", "::1]", "[example.com]", "bad host"):
+        with pytest.raises(InvalidOptionError, match="proxy.host"):
+            parse_proxy({"type": "socks5", "host": bad_host, "port": 1080})
+
+    for bad_url in ("socks5://[   ]:1080", "socks5://u:p@[[::1]]:1080", "socks5://bad host:1080"):
+        with pytest.raises(ProxyError):
+            parse_proxy(bad_url)

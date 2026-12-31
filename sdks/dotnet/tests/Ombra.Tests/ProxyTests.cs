@@ -53,6 +53,70 @@ public sealed class ProxyTests
     }
 
     [Fact]
+    public void EnforcesSocks5CredentialByteLimitsAndStrictHostNormalization()
+    {
+        foreach (var scheme in new[] { "socks5", "socks5h" })
+        {
+            var exact = ProxyParser.Parse($"{scheme}://{new string('u', 255)}:{new string('p', 255)}@proxy.internal:1080")!;
+            Assert.Equal(255, Encoding.UTF8.GetByteCount(exact.Username!));
+            Assert.Equal(255, Encoding.UTF8.GetByteCount(exact.Password!));
+
+            var encodedOk = ProxyParser.Parse(
+                $"{scheme}://{string.Concat(Enumerable.Repeat("%20", 100))}:{string.Concat(Enumerable.Repeat("%D0%BF", 127))}a@proxy.internal:1080")!;
+            Assert.Equal(100, Encoding.UTF8.GetByteCount(encodedOk.Username!));
+            Assert.Equal(255, Encoding.UTF8.GetByteCount(encodedOk.Password!));
+
+            Assert.Throws<ProxyException>(() => ProxyParser.Parse($"{scheme}://{new string('u', 256)}:p@proxy.internal:1080"));
+            Assert.Throws<ProxyException>(() => ProxyParser.Parse($"{scheme}://u:{new string('p', 256)}@proxy.internal:1080"));
+            Assert.Throws<ProxyException>(() => ProxyParser.Parse($"{scheme}://{string.Concat(Enumerable.Repeat("%D0%BF", 128))}:p@proxy.internal:1080"));
+            Assert.Throws<ProxyException>(() => ProxyParser.Parse($"{scheme}://u:{string.Concat(Enumerable.Repeat("%D0%BF", 128))}@proxy.internal:1080"));
+        }
+
+        Assert.Throws<ProxyException>(() => ProxyParser.Parse(new ProxyOption
+        {
+            Type = "socks5",
+            Host = "proxy.internal",
+            Port = 1080,
+            Username = new string('п', 128),
+        }));
+        Assert.Throws<ProxyException>(() => ProxyParser.Parse(new ProxyOption
+        {
+            Server = "socks5://proxy.internal:1080",
+            Password = new string('п', 128),
+        }));
+
+        var httpLong = ProxyParser.Parse($"http://{new string('u', 300)}:{new string('p', 300)}@proxy.internal:8080")!;
+        Assert.Equal(300, httpLong.Username!.Length);
+
+        foreach (var scheme in new[] { "http", "https", "socks5" })
+        {
+            var ipv6 = ProxyParser.Parse(new ProxyOption
+            {
+                Type = scheme,
+                Host = "[::1]",
+                Port = 1080,
+            })!;
+            Assert.Equal("::1", ipv6.Host);
+            Assert.Equal($"{scheme}://[::1]:1080", ipv6.ServerUrl);
+        }
+
+        foreach (var badHost in new[] { "[]", "[ ]", "[[::1]]", "[::1", "::1]", "[example.com]", "bad host" })
+        {
+            Assert.Throws<InvalidOptionException>(() => ProxyParser.Parse(new ProxyOption
+            {
+                Type = "socks5",
+                Host = badHost,
+                Port = 1080,
+            }));
+        }
+
+        foreach (var badUrl in new[] { "socks5://[   ]:1080", "socks5://u:p@[[::1]]:1080", "socks5://bad host:1080" })
+        {
+            Assert.Throws<ProxyException>(() => ProxyParser.Parse(badUrl));
+        }
+    }
+
+    [Fact]
     public async Task PassesUnauthenticatedProxyDirectlyWithoutRelay()
     {
         var parsed = ProxyParser.Parse(new ProxyOption
